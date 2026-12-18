@@ -46,10 +46,23 @@ def split_persons(
 
 
 def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Wilson score interval; never collapses to 0–0 when n > 0 and successes == 0."""
     if n == 0:
-        return (0.0, 0.0)
+        return (float("nan"), float("nan"))
     phat = successes / n
     denom = 1 + z**2 / n
     centre = (phat + z**2 / (2 * n)) / denom
     margin = z * np.sqrt((phat * (1 - phat) + z**2 / (4 * n)) / n) / denom
-    return (float(max(0.0, centre - margin)), float(min(1.0, centre + margin)))
+    lo = float(max(0.0, centre - margin))
+    hi = float(min(1.0, centre + margin))
+    if successes == 0 and hi <= lo:
+        hi = min(1.0, 3.0 / n)
+    return (lo, hi)
+
+
+def random_baseline_rates(gallery_size: int) -> tuple[float, float]:
+    if gallery_size <= 0:
+        return (float("nan"), float("nan"))
+    rank1 = 1.0 / gallery_size
+    top5 = min(5, gallery_size) / gallery_size
+    return (rank1, top5)

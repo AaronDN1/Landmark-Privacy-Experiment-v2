@@ -65,7 +65,19 @@ python -m landmark_privacy.app
 
 ## Outputs
 
-Export creates a timestamped folder with `trials.csv`, `summary.csv`, `geometry_proxy.csv`, `settings.json`, and PNG charts.
+Each run auto-saves under **`results_runs/run_<timestamp>/`** (older `results_muct/` exports are unchanged). Files:
+
+- `summary.csv`, `decision_table.csv`, `geometry_proxy.csv` — aggregate tables  
+- `trials_summary.csv` — per-trial metrics (no full rankings)  
+- `rankings.jsonl.gz` — full candidate order with distances  
+- `settings.json` — settings, random seed, git commit, MUCT metadata  
+
+## Modes
+
+- **Cohort** — evaluates held-out people (default).  
+- **Single reference** — uses the image chosen with **Pick Random** / **Choose reference** for that run.
+
+Manual landmark counts (e.g. **17**) run when automatic sequence is unchecked.
 
 ## Limitations
 

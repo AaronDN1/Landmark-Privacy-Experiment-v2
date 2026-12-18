@@ -19,6 +19,17 @@ class RankResult:
     rank1_correct: bool
     top5_correct: bool
     tied_at_true_rank: int
+    gallery_image_by_person: dict[str, str]
+
+    def ranking_with_scores(self) -> list[tuple[str, float]]:
+        return [(p, float(self.scores[i])) for i, p in enumerate(self.ranking)]
+
+    def top_k(self, k: int = 10) -> list[tuple[str, float, str]]:
+        out: list[tuple[str, float, str]] = []
+        for p in self.ranking[:k]:
+            idx = self.gallery_persons.index(p)
+            out.append((p, float(self.scores[idx]), self.gallery_image_by_person.get(p, "")))
+        return out
 
 
 def rank_gallery(
@@ -28,6 +39,7 @@ def rank_gallery(
     method: CompareMethod,
     global_indices: list[int],
     true_person: str,
+    gallery_image_by_person: dict[str, str] | None = None,
 ) -> RankResult:
     persons = sorted(gallery_pts.keys())
     stack = np.stack([gallery_pts[p] for p in persons], axis=0)
@@ -43,6 +55,7 @@ def rank_gallery(
     true_rank = better + 1
     rank1 = ranking[0] == true_person
     top5 = true_person in ranking[:5]
+    imgs = gallery_image_by_person or {p: "" for p in persons}
     return RankResult(
         true_person=true_person,
         gallery_persons=persons,
@@ -52,4 +65,5 @@ def rank_gallery(
         rank1_correct=rank1,
         top5_correct=top5,
         tied_at_true_rank=tied_same,
+        gallery_image_by_person=imgs,
     )

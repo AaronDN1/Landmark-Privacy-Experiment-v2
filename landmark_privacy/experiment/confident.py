@@ -1,4 +1,4 @@
-"""Thresholded 'confident match' decisions tuned on development persons."""
+"""Thresholded match decisions tuned on development persons."""
 
 from __future__ import annotations
 
@@ -13,7 +13,16 @@ from landmark_privacy.experiment.matching import CompareMethod, dissimilarity
 class ConfidentDecision:
     claimed_person: str | None
     score: float
-    threshold: float
+    threshold: float | None
+    claims_enabled: bool
+
+
+@dataclass
+class ThresholdTuneResult:
+    threshold: float | None
+    feasible: bool
+    dev_fpr: float | None
+    dev_tpr: float | None
 
 
 def best_gallery_match(
@@ -28,7 +37,8 @@ def best_gallery_match(
         s = dissimilarity(query, g, mask, method, global_indices)
         if s < best_s:
             best_s, best_p = s, p
-    assert best_p is not None
+    if best_p is None:
+        raise ValueError("empty gallery")
     return best_p, best_s
 
 
@@ -36,29 +46,72 @@ def tune_threshold(
     dev_scores_when_correct: list[float],
     dev_scores_when_wrong: list[float],
     privacy_max_fpr: float,
-) -> float:
-    """Pick threshold minimizing wrong claims subject to optional FPR cap on dev."""
+) -> ThresholdTuneResult:
+    """Pick threshold maximizing TPR on dev subject to dev FPR ≤ privacy_max_fpr."""
     if not dev_scores_when_correct:
-        return 0.0
+        return ThresholdTuneResult(None, False, None, None)
+
     candidates = sorted(set(dev_scores_when_correct + dev_scores_when_wrong))
     if not candidates:
-        return float(np.median(dev_scores_when_correct))
+        return ThresholdTuneResult(None, False, None, None)
 
-    best_t = candidates[-1]
-    best_acc = -1.0
+    best: ThresholdTuneResult | None = None
     for t in candidates:
         if dev_scores_when_wrong:
-            fpr = np.mean([s <= t for s in dev_scores_when_wrong])
-            if fpr > privacy_max_fpr:
+            fpr = float(np.mean([s <= t for s in dev_scores_when_wrong]))
+            if fpr > privacy_max_fpr + 1e-12:
                 continue
-        tp = np.mean([s <= t for s in dev_scores_when_correct])
-        if tp >= best_acc:
-            best_acc = tp
-            best_t = t
-    return float(best_t)
+        else:
+            fpr = 0.0
+        tpr = float(np.mean([s <= t for s in dev_scores_when_correct]))
+        cand = ThresholdTuneResult(threshold=float(t), feasible=True, dev_fpr=fpr, dev_tpr=tpr)
+        if best is None or (cand.dev_tpr or 0) >= (best.dev_tpr or 0):
+            best = cand
+
+    if best is None:
+        return ThresholdTuneResult(None, False, None, None)
+    return best
 
 
-def decide_confident(score: float, threshold: float, person: str) -> ConfidentDecision:
-    if score <= threshold:
-        return ConfidentDecision(claimed_person=person, score=score, threshold=threshold)
-    return ConfidentDecision(claimed_person=None, score=score, threshold=threshold)
+def tune_threshold_absent(
+    dev_scores_when_absent: list[float],
+    privacy_max_fpr: float,
+) -> ThresholdTuneResult:
+    """When the target is absent, any claim (score ≤ threshold) is a false claim."""
+    if not dev_scores_when_absent:
+        return ThresholdTuneResult(None, False, None, None)
+    candidates = sorted(set(dev_scores_when_absent))
+    best: ThresholdTuneResult | None = None
+    for t in candidates:
+        fpr = float(np.mean([s <= t for s in dev_scores_when_absent]))
+        if fpr > privacy_max_fpr + 1e-12:
+            continue
+        cand = ThresholdTuneResult(threshold=float(t), feasible=True, dev_fpr=fpr, dev_tpr=None)
+        if best is None or (cand.threshold or 0) > (best.threshold or 0):
+            best = cand
+    if best is None:
+        return ThresholdTuneResult(None, False, None, None)
+    return best
+
+
+def decide_confident(score: float, tune: ThresholdTuneResult, person: str) -> ConfidentDecision:
+    if not tune.feasible or tune.threshold is None:
+        return ConfidentDecision(
+            claimed_person=None,
+            score=score,
+            threshold=None,
+            claims_enabled=False,
+        )
+    if score <= tune.threshold:
+        return ConfidentDecision(
+            claimed_person=person,
+            score=score,
+            threshold=tune.threshold,
+            claims_enabled=True,
+        )
+    return ConfidentDecision(
+        claimed_person=None,
+        score=score,
+        threshold=tune.threshold,
+        claims_enabled=True,
+    )

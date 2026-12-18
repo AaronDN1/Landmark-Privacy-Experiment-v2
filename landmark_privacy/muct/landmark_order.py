@@ -119,3 +119,12 @@ def indices_for_count(count: int) -> list[int]:
 def prefix_counts_up_to(count: int) -> list[int]:
     """Nested subset sizes to evaluate when attacking with `count` points."""
     return [c for c in AUTOMATIC_LANDMARK_COUNTS if c <= count]
+
+
+def attack_sizes_for_landmark_counts(landmark_counts: list[int]) -> list[int]:
+    """Union of nested automatic subset sizes plus any custom counts (e.g. 17)."""
+    sizes: set[int] = set()
+    for c in landmark_counts:
+        sizes.update(prefix_counts_up_to(c))
+        sizes.add(c)
+    return sorted(sizes)

@@ -62,3 +62,7 @@ def gallery_landmarks_by_person(
             continue
         out[pid] = pts
     return out
+
+
+def gallery_image_names_by_person(plans: dict[str, PersonMediaPlan]) -> dict[str, str]:
+    return {pid: plan.gallery_name for pid, plan in plans.items()}

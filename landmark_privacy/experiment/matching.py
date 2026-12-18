@@ -29,24 +29,28 @@ def _interocular_scale(pts: np.ndarray, indices_in_full: list[int], eye_left: in
     return float(np.sqrt(np.mean(np.sum((pts - c) ** 2, axis=1)))) or 1.0
 
 
-def _procrustes_distance(src: np.ndarray, dst: np.ndarray) -> float:
+def procrustes_aligned_distance(src: np.ndarray, dst: np.ndarray) -> float:
+    """
+    Mean landmark error after optimal similarity transform (src → dst).
+    Identical shapes up to translation, rotation, and uniform scale → ~0.
+    """
     if src.shape != dst.shape or len(src) < 2:
         return float("inf")
     src_c = src - src.mean(axis=0)
     dst_c = dst - dst.mean(axis=0)
-    n = src.shape[0]
-    cov = dst_c.T @ src_c / n
+    cov = src_c.T @ dst_c
     u, _, vt = np.linalg.svd(cov)
     r = u @ vt
     if np.linalg.det(r) < 0:
         u[:, -1] *= -1
         r = u @ vt
-    src_var = np.sum(src_c**2) / n
-    if src_var < 1e-12:
-        return float(np.linalg.norm(dst_c - src_c))
-    scale = np.trace(r @ cov) / src_var
-    aligned = scale * (src_c @ r.T) + dst.mean(axis=0)
-    return float(np.mean(np.linalg.norm(aligned - dst, axis=1)))
+    rotated = src_c @ r
+    denom = float(np.sum(rotated**2))
+    if denom < 1e-12:
+        return float(np.mean(np.linalg.norm(dst_c - src_c, axis=1)))
+    scale = float(np.sum(rotated * dst_c) / denom)
+    aligned = scale * rotated
+    return float(np.mean(np.linalg.norm(aligned - dst_c, axis=1)))
 
 
 def dissimilarity(
@@ -73,7 +77,7 @@ def dissimilarity(
         return float(np.mean(np.linalg.norm(qc - gc, axis=1)))
 
     if method == CompareMethod.PROCRUSTES_ALIGNED:
-        return _procrustes_distance(q, g)
+        return procrustes_aligned_distance(q, g)
 
     raise ValueError(f"Unknown method: {method}")
 
@@ -85,7 +89,6 @@ def dissimilarity_batch(
     method: CompareMethod,
     global_indices: list[int],
 ) -> np.ndarray:
-    """Vectorized dissimilarity from one query to N gallery shapes (N, P, 2)."""
     return np.array(
         [dissimilarity(query, gallery_stack[i], mask, method, global_indices) for i in range(len(gallery_stack))],
         dtype=np.float64,
