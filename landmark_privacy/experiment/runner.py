@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import time
@@ -18,7 +20,6 @@ from landmark_privacy.experiment.confident import (
     best_gallery_match,
     decide_confident,
     tune_threshold,
-    tune_threshold_absent,
 )
 from landmark_privacy.experiment.export_io import write_rankings_jsonl_gz
 from landmark_privacy.experiment.gallery import (
@@ -26,7 +27,8 @@ from landmark_privacy.experiment.gallery import (
     gallery_image_names_by_person,
     gallery_landmarks_by_person,
 )
-from landmark_privacy.experiment.geometry_proxy import fit_geometry_proxy, mean_prediction_error
+from landmark_privacy.experiment.decision import DecisionSettings, build_decision_table
+from landmark_privacy.experiment.geometry_proxy import evaluate_geometry_proxy, fit_geometry_proxy
 from landmark_privacy.experiment.matching import CompareMethod
 from landmark_privacy.experiment.provenance import build_info
 from landmark_privacy.experiment.ranking import RankResult, rank_gallery
@@ -37,7 +39,7 @@ from landmark_privacy.muct.landmark_order import (
     indices_for_count,
     prefix_counts_up_to,
 )
-from landmark_privacy.muct.loader import FaceRecord, MuctDataset
+from landmark_privacy.muct.loader import FaceRecord, LoadStats, MuctDataset
 
 
 class ExperimentMode(str, Enum):
@@ -58,8 +60,9 @@ class ExperimentSettings:
     single_reference_image: str | None = None
     criteria_rank1_max: float = 0.05
     criteria_top5_max: float = 0.20
-    criteria_include_exact_photo: bool = False
-    exact_photo_requires_same_image: bool = True
+    criteria_conservative_includes_exact: bool = True
+    geometry_error_max_normalized: float | None = None
+    min_eval_people: int = 20
     auto_export_dir: str | None = None
 
 
@@ -72,6 +75,7 @@ class TrialRow:
     person_id: str
     split: str
     reference_image: str
+    gallery_image_id: str
     gallery_size: int
     method: str
     attack_label: str
@@ -89,6 +93,12 @@ class TrialRow:
 
 def _records_dict(records: list[FaceRecord]) -> dict[str, FaceRecord]:
     return {r.name: r for r in records}
+
+
+def _stable_rng(seed: int, *parts: str) -> np.random.Generator:
+    payload = f"{seed}|" + "|".join(parts)
+    digest = hashlib.md5(payload.encode("utf-8")).hexdigest()
+    return np.random.default_rng(int(digest[:16], 16))
 
 
 def _combine_landmarks(
@@ -193,8 +203,10 @@ def _reference_for_scenario(
         return plan.probe_names[0] if plan.probe_names else None
     if scenario == "exact_photo":
         return plan.gallery_name
-    if scenario == "multiple_exposures" and len(plan.probe_names) >= 2:
-        return f"{plan.probe_names[0]}|{plan.probe_names[1]}"
+    if scenario == "multiple_exposures":
+        probes = [n for n in plan.probe_names if n != plan.gallery_name]
+        if len(probes) >= 2:
+            return f"{probes[0]}|{probes[1]}"
     if scenario == "absent_from_gallery":
         return plan.probe_names[0] if plan.probe_names else None
     return None
@@ -204,10 +216,19 @@ class ExperimentRunner:
     def __init__(self, settings: ExperimentSettings):
         self.settings = settings
         self.cancelled = False
-        self._rankings: list[dict[str, Any]] = []
+        self._rankings_path: str | None = None
+        self._ranking_records_for_ui: list[dict[str, Any]] = []
 
     def cancel(self) -> None:
         self.cancelled = True
+
+    def _write_ranking(self, record: dict[str, Any]) -> None:
+        if len(self._ranking_records_for_ui) < 50:
+            self._ranking_records_for_ui.append(record)
+        if not self._rankings_path:
+            return
+        with gzip.open(self._rankings_path, "at", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
 
     def run(
         self,
@@ -215,7 +236,15 @@ class ExperimentRunner:
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
         t0 = time.time()
         s = self.settings
-        self._rankings = []
+        self._ranking_records_for_ui = []
+        if s.auto_export_dir:
+            os.makedirs(s.auto_export_dir, exist_ok=True)
+            self._rankings_path = os.path.join(s.auto_export_dir, "rankings.jsonl.gz")
+            with gzip.open(self._rankings_path, "wt", encoding="utf-8"):
+                pass
+        else:
+            self._rankings_path = None
+
         ds = MuctDataset.load(s.dataset_root, include_mirrors=False, cameras=("a", "d", "e"))
         records = _records_dict(ds.records)
         by_person = {p: ds.images_for_person(p) for p in ds.persons()}
@@ -225,12 +254,9 @@ class ExperimentRunner:
         trials: list[TrialRow] = []
         summary_rows: list[dict] = []
         geometry_rows: list[dict] = []
-        decision_rows: list[dict] = []
-
         gallery_cache: dict[tuple[int, ...], dict[str, np.ndarray]] = {}
         method_cache: dict[int, CompareMethod] = {}
         present_tune: dict[tuple[int, str, str], ThresholdTuneResult] = {}
-        absent_tune: dict[tuple[int, str], ThresholdTuneResult] = {}
         rank_cache: dict[tuple, RankResult] = {}
         ranking_written: set[tuple] = set()
 
@@ -268,13 +294,30 @@ class ExperimentRunner:
                 ]
                 model = fit_geometry_proxy(dev_xy, disclosed_indices, random_seed=s.random_seed)
                 if model is not None:
+                    gmetrics = evaluate_geometry_proxy(model, eval_xy)
                     geometry_rows.append(
                         {
                             "disclosed_points": disclosed,
                             "selected_point_ids": " ".join(map(str, disclosed_indices)),
                             "num_remaining_points": len(model.target_indices),
-                            "mean_norm_error_px_eval": mean_prediction_error(model, eval_xy),
-                            "note": "Landmark completion proxy — not face-image generator performance.",
+                            "mean_norm_error_px_eval": gmetrics.get("mean_error_interocular_units"),
+                            "geometry_proxy_error_normalized": gmetrics.get("mean_error_interocular_units"),
+                            "geometry_eval_faces": gmetrics.get("n_eval_faces"),
+                            **{k: v for k, v in gmetrics.items() if k.startswith("region_")},
+                            "note": "Withheld-landmark geometry proxy — not generated-face pose/appearance.",
+                            "random_seed": s.random_seed,
+                        }
+                    )
+                else:
+                    geometry_rows.append(
+                        {
+                            "disclosed_points": disclosed,
+                            "selected_point_ids": " ".join(map(str, disclosed_indices)),
+                            "num_remaining_points": max(0, 68 - disclosed),
+                            "mean_norm_error_px_eval": float("nan"),
+                            "geometry_proxy_error_normalized": float("nan"),
+                            "geometry_eval_faces": 0,
+                            "note": "Geometry proxy unavailable (insufficient dev faces for fit).",
                             "random_seed": s.random_seed,
                         }
                     )
@@ -339,18 +382,22 @@ class ExperimentRunner:
                             continue
                         if scenario == "different_photo" and ref == plan.gallery_name:
                             continue
-                        q, mv = records[ref].selected_landmarks(sub_indices)
+                        q_base, mv = records[ref].selected_landmarks(sub_indices)
                         if not np.all(mv):
                             continue
-                        if s.perturbation_sigma > 0 and scenario == "exact_photo":
-                            q = q + np.random.default_rng(s.random_seed + hash(ref)).normal(
-                                0, s.perturbation_sigma, q.shape
-                            )
+                        q = q_base.copy()
                         gal = dict(gallery)
                         attack_scenario = scenario
                         if scenario == "exact_photo":
-                            attack_scenario = "exact_photo_idealized_annotation_reuse"
-                            gal[pid] = q.copy()
+                            if s.perturbation_sigma > 0:
+                                q = q_base + _stable_rng(
+                                    s.random_seed, "noise", ref, str(subset_n)
+                                ).normal(0, s.perturbation_sigma, q_base.shape)
+                                attack_scenario = "exact_photo_simulated_query_noise"
+                            else:
+                                attack_scenario = "exact_photo_idealized_annotation_reuse"
+                                gal[pid] = q_base.copy()
+                                q = q_base.copy()
                         cache_key = (subset_n, attack_scenario, pid, ref, method.value)
                         res = rank_cache.get(cache_key)
                         if res is None:
@@ -359,24 +406,27 @@ class ExperimentRunner:
                         tid = str(uuid.uuid4())
                         if cache_key not in ranking_written:
                             ranking_written.add(cache_key)
-                            self._rankings.append(
-                                _ranking_record(
-                                    res,
-                                    {
-                                        "trial_id": tid,
-                                        "scenario": attack_scenario,
-                                        "subset_points": subset_n,
-                                        "disclosed_points": disclosed,
-                                        "person_id": pid,
-                                        "split": person_split,
-                                        "reference_image": ref,
-                                        "gallery_size": len(gal),
-                                        "method": method.value,
-                                        "attack_label": label,
-                                        "point_ids": sub_indices,
-                                    },
-                                )
+                            rec = _ranking_record(
+                                res,
+                                {
+                                    "trial_id": tid,
+                                    "scenario": attack_scenario,
+                                    "subset_points": subset_n,
+                                    "disclosed_points": disclosed,
+                                    "person_id": pid,
+                                    "split": person_split,
+                                    "reference_image": ref,
+                                    "gallery_image_id": plan.gallery_name,
+                                    "gallery_size": len(gal),
+                                    "method": method.value,
+                                    "attack_label": label,
+                                    "point_ids": sub_indices,
+                                    "simulated_noise_sigma": s.perturbation_sigma
+                                    if attack_scenario == "exact_photo_simulated_query_noise"
+                                    else 0.0,
+                                },
                             )
+                            self._write_ranking(rec)
                         trials.append(
                             TrialRow(
                                 trial_id=tid,
@@ -386,6 +436,7 @@ class ExperimentRunner:
                                 person_id=pid,
                                 split=person_split,
                                 reference_image=ref,
+                                gallery_image_id=plan.gallery_name,
                                 gallery_size=len(gal),
                                 method=method.value,
                                 attack_label=label,
@@ -431,6 +482,7 @@ class ExperimentRunner:
                                 person_id=pid,
                                 split=person_split,
                                 reference_image=ref,
+                                gallery_image_id=plan.gallery_name,
                                 gallery_size=len(gal),
                                 method=method.value,
                                 attack_label=label,
@@ -469,12 +521,19 @@ class ExperimentRunner:
                 if s.mode == ExperimentMode.SINGLE_REFERENCE:
                     sel = s.single_reference_image
                     probes = [n for n in plan.probe_names if n != plan.gallery_name]
-                    if sel and len(probes) >= 1:
-                        refs = [sel, probes[0]] if probes[0] != sel else probes[:2]
-                    else:
+                    if not sel or len(probes) < 1:
+                        continue
+                    refs = (
+                        [sel, probes[0]]
+                        if probes[0] != sel
+                        else (probes[:2] if len(probes) >= 2 else [])
+                    )
+                    if len(refs) < 2:
                         continue
                 else:
-                    refs = plan.probe_names[:2]
+                    refs = [n for n in plan.probe_names if n != plan.gallery_name][:2]
+                    if len(refs) < 2:
+                        continue
                 try:
                     q = _combine_landmarks(records, refs, disclosed_indices)
                 except ValueError:
@@ -483,7 +542,7 @@ class ExperimentRunner:
                     q, gallery_full, mask, method, disclosed_indices, pid, gallery_imgs
                 )
                 tid = str(uuid.uuid4())
-                self._rankings.append(
+                self._write_ranking(
                     _ranking_record(
                         res,
                         {
@@ -494,6 +553,7 @@ class ExperimentRunner:
                             "person_id": pid,
                             "split": split.group_for(pid),
                             "reference_image": "|".join(refs),
+                            "gallery_image_id": plan.gallery_name,
                             "gallery_size": len(gallery_full),
                             "method": method.value,
                             "attack_label": f"full_disclosed_{disclosed}",
@@ -510,6 +570,7 @@ class ExperimentRunner:
                         person_id=pid,
                         split=split.group_for(pid),
                         reference_image="|".join(refs),
+                        gallery_image_id=plan.gallery_name,
                         gallery_size=len(gallery_full),
                         method=method.value,
                         attack_label=f"full_disclosed_{disclosed}",
@@ -531,9 +592,9 @@ class ExperimentRunner:
                 method = method_cache.get(disclosed, CompareMethod.PROCRUSTES_ALIGNED)
                 gallery = get_gallery(sub_indices)
                 mask = np.ones(len(sub_indices), dtype=bool)
-                key_a = (disclosed, method.value)
-                if key_a not in absent_tune:
-                    dev_absent_scores = []
+                tune_key = (disclosed, "different_photo", method.value)
+                if tune_key not in present_tune:
+                    dev_ok, dev_bad = [], []
                     for dpid in plans:
                         if split.group_for(dpid) != "dev" or dpid not in gallery:
                             continue
@@ -544,16 +605,10 @@ class ExperimentRunner:
                         qd, md = records[refn].selected_landmarks(sub_indices)
                         if not np.all(md):
                             continue
-                        gal = {k: v for k, v in gallery.items() if k != dpid}
-                        _, score = best_gallery_match(qd, gal, mask, method, sub_indices)
-                        dev_absent_scores.append(score)
-                    absent_tune[key_a] = (
-                        tune_threshold_absent(dev_absent_scores, s.privacy_max_fpr)
-                        if dev_absent_scores
-                        else ThresholdTuneResult(None, False, None, None)
-                    )
-
-                absent_tune_res = absent_tune[key_a]
+                        claimed, score = best_gallery_match(qd, gallery, mask, method, sub_indices)
+                        (dev_ok if claimed == dpid else dev_bad).append(score)
+                    present_tune[tune_key] = tune_threshold(dev_ok, dev_bad, s.privacy_max_fpr)
+                tune_present = present_tune[tune_key]
                 eval_absent = [p for p in _eval_subjects(s, split, plans, records) if p in gallery]
                 for pid in eval_absent:
                     plan = plans[pid]
@@ -565,7 +620,7 @@ class ExperimentRunner:
                         continue
                     gal = {k: v for k, v in gallery.items() if k != pid}
                     claimed, score = best_gallery_match(q, gal, mask, method, sub_indices)
-                    dec = decide_confident(score, absent_tune_res, claimed)
+                    dec = decide_confident(score, tune_present, claimed)
                     trials.append(
                         TrialRow(
                             trial_id=str(uuid.uuid4()),
@@ -575,6 +630,7 @@ class ExperimentRunner:
                             person_id=pid,
                             split=split.group_for(pid),
                             reference_image=ref,
+                            gallery_image_id=plan.gallery_name,
                             gallery_size=len(gal),
                             method=method.value,
                             attack_label=f"full_disclosed_{disclosed}",
@@ -585,11 +641,15 @@ class ExperimentRunner:
                             confident_claim=dec.claimed_person is not None,
                             confident_correct=False,
                             claims_enabled=dec.claims_enabled,
-                            threshold_feasible=absent_tune_res.feasible,
+                            threshold_feasible=tune_present.feasible,
                             absent_from_gallery=True,
                             point_ids=" ".join(map(str, sub_indices)),
                         )
                     )
+
+        if self.cancelled:
+            meta_partial = {"completed": False, "cancelled": True}
+            raise InterruptedError("Experiment cancelled by user")
 
         trials_df = pd.DataFrame([asdict(t) for t in trials])
         geom_df = pd.DataFrame(geometry_rows)
@@ -623,8 +683,13 @@ class ExperimentRunner:
                     r1 = int(subdf["rank1"].sum())
                     t5 = int(subdf["top5"].sum())
                     lo, hi = wilson_interval(r1, n)
-                    geom_err = geom_df.loc[geom_df["disclosed_points"] == disclosed, "mean_norm_error_px_eval"]
-                    geom_val = float(geom_err.iloc[0]) if len(geom_err) else float("nan")
+                    geom_val = float("nan")
+                    if not geom_df.empty and "disclosed_points" in geom_df.columns:
+                        geom_err = geom_df.loc[
+                            geom_df["disclosed_points"] == disclosed, "geometry_proxy_error_normalized"
+                        ]
+                        if len(geom_err):
+                            geom_val = float(geom_err.iloc[0])
                     row = {
                         "scenario": scenario,
                         "disclosed_points": disclosed,
@@ -640,6 +705,7 @@ class ExperimentRunner:
                         "random_baseline_top5": t5_base,
                         "gallery_size": int(subdf["gallery_size"].iloc[0]),
                         "geometry_proxy_error_px": geom_val,
+                        "geometry_proxy_error_normalized": geom_val,
                         "random_seed": s.random_seed,
                         "point_ids": subdf["point_ids"].iloc[0],
                     }
@@ -697,55 +763,19 @@ class ExperimentRunner:
 
         summary_df = pd.DataFrame(summary_rows)
 
-        for disclosed in s.landmark_counts:
-            primary = summary_df[
-                (summary_df["disclosed_points"] == disclosed)
-                & (summary_df["subset_points"] == disclosed)
-                & (summary_df["scenario"] == "different_photo")
-            ]
-            if primary.empty:
-                decision_rows.append(
-                    {
-                        "disclosed_points": disclosed,
-                        "decision": "insufficient_evidence",
-                        "reason": "No eval cohort trials for this count.",
-                    }
-                )
-                continue
-            row = primary.iloc[0]
-            meets = (
-                row.get("rank1_rate", 1) <= s.criteria_rank1_max
-                and row.get("top5_rate", 1) <= s.criteria_top5_max
-            )
-            if s.criteria_include_exact_photo:
-                ex = summary_df[
-                    (summary_df["disclosed_points"] == disclosed)
-                    & (summary_df["subset_points"] == disclosed)
-                    & (summary_df["scenario"] == "exact_photo_idealized_annotation_reuse")
-                ]
-                if not ex.empty and ex.iloc[0].get("rank1_rate", 1) > 0:
-                    meets = False
-            if meets:
-                decision = "meets_exploratory_criteria"
-            else:
-                decision = "fails_exploratory_criteria"
-            decision_rows.append(
-                {
-                    "disclosed_points": disclosed,
-                    "point_ids": row.get("point_ids", ""),
-                    "rank1_rate": row.get("rank1_rate"),
-                    "top5_rate": row.get("top5_rate"),
-                    "wilson_rank1_lo": row.get("wilson_rank1_lo"),
-                    "wilson_rank1_hi": row.get("wilson_rank1_hi"),
-                    "geometry_proxy_error_px": row.get("geometry_proxy_error_px"),
-                    "decision": decision,
-                    "criteria_rank1_max": s.criteria_rank1_max,
-                    "criteria_top5_max": s.criteria_top5_max,
-                    "criteria_note": "Adjustable exploratory thresholds — not workplace safety standards.",
-                }
-            )
-
-        decision_df = pd.DataFrame(decision_rows)
+        decision_df = build_decision_table(
+            summary_df,
+            geom_df,
+            s.landmark_counts,
+            mode=s.mode.value,
+            settings=DecisionSettings(
+                criteria_rank1_max=s.criteria_rank1_max,
+                criteria_top5_max=s.criteria_top5_max,
+                conservative_includes_exact=s.criteria_conservative_includes_exact,
+                geometry_error_max_normalized=s.geometry_error_max_normalized,
+                min_eval_people=s.min_eval_people,
+            ),
+        )
         info = build_info(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
         meta = {
             **info,
@@ -759,6 +789,11 @@ class ExperimentRunner:
             "gallery_eval_identities": shared_gallery_dev_eval[1],
             "gallery_note": "One gallery image per identity; gallery includes both dev and eval people.",
             "num_images_used": len(ds.records),
+            "load_stats": asdict(ds.stats),
+            "dataset_path": s.dataset_root,
+            "coordinate_system": "muct76-opencv pixels",
+            "completed": True,
+            "cancelled": False,
             "landmark_counts": s.landmark_counts,
             "elapsed_sec": time.time() - t0,
             "nested_order": NESTED_LANDMARK_ORDER,
@@ -800,7 +835,15 @@ class ExperimentRunner:
         summary.to_csv(paths["summary"], index=False)
         geometry.to_csv(paths["geometry"], index=False)
         decision.to_csv(paths["decision"], index=False)
-        write_rankings_jsonl_gz(paths["rankings"], self._rankings)
+        if self._rankings_path and os.path.isfile(self._rankings_path):
+            import shutil
+
+            src = os.path.normpath(self._rankings_path)
+            dst = os.path.normpath(paths["rankings"])
+            if src != dst:
+                shutil.copyfile(src, dst)
+        elif self._ranking_records_for_ui:
+            write_rankings_jsonl_gz(paths["rankings"], self._ranking_records_for_ui)
         with open(paths["settings"], "w", encoding="utf-8") as f:
             json.dump({"settings": asdict(settings), "meta": meta}, f, indent=2)
         return paths

@@ -15,42 +15,62 @@ class CompareMethod(str, Enum):
 
 def _valid_points(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     m = mask.astype(bool)
-    return a[m], b[m]
+    q, g = a[m], b[m]
+    if len(q) == 0:
+        return q, g
+    if not np.all(np.isfinite(q)) or not np.all(np.isfinite(g)):
+        return np.empty((0, 2)), np.empty((0, 2))
+    return q, g
 
 
 def _interocular_scale(pts: np.ndarray, indices_in_full: list[int], eye_left: int = 31, eye_right: int = 36) -> float:
+    """Face scale from disclosed attack landmarks only (subset may omit eyes → RMS fallback)."""
     idx_map = {gid: i for i, gid in enumerate(indices_in_full)}
     if eye_left in idx_map and eye_right in idx_map:
         i, j = idx_map[eye_left], idx_map[eye_right]
         d = np.linalg.norm(pts[i] - pts[j])
-        if d > 1e-6:
+        if np.isfinite(d) and d > 1e-6:
             return float(d)
     c = pts.mean(axis=0)
-    return float(np.sqrt(np.mean(np.sum((pts - c) ** 2, axis=1)))) or 1.0
+    spread = float(np.sqrt(np.mean(np.sum((pts - c) ** 2, axis=1))))
+    return spread if np.isfinite(spread) and spread > 1e-6 else float("nan")
 
 
-def procrustes_aligned_distance(src: np.ndarray, dst: np.ndarray) -> float:
-    """
-    Mean landmark error after optimal similarity transform (src → dst).
-    Identical shapes up to translation, rotation, and uniform scale → ~0.
-    """
-    if src.shape != dst.shape or len(src) < 2:
+def _shape_normalize(pts: np.ndarray, global_indices: list[int]) -> np.ndarray | None:
+    s = _interocular_scale(pts, global_indices)
+    if not np.isfinite(s):
+        return None
+    return (pts - pts.mean(axis=0)) / s
+
+
+def procrustes_rotation_distance(src_n: np.ndarray, dst_n: np.ndarray) -> float:
+    """Rotation alignment after per-shape scale normalization (scale not used for ranking)."""
+    if src_n.shape != dst_n.shape or len(src_n) < 2:
         return float("inf")
-    src_c = src - src.mean(axis=0)
-    dst_c = dst - dst.mean(axis=0)
+    src_c = src_n - src_n.mean(axis=0)
+    dst_c = dst_n - dst_n.mean(axis=0)
     cov = src_c.T @ dst_c
     u, _, vt = np.linalg.svd(cov)
     r = u @ vt
     if np.linalg.det(r) < 0:
         u[:, -1] *= -1
         r = u @ vt
-    rotated = src_c @ r
-    denom = float(np.sum(rotated**2))
-    if denom < 1e-12:
-        return float(np.mean(np.linalg.norm(dst_c - src_c, axis=1)))
-    scale = float(np.sum(rotated * dst_c) / denom)
-    aligned = scale * rotated
+    aligned = src_c @ r
     return float(np.mean(np.linalg.norm(aligned - dst_c, axis=1)))
+
+
+def procrustes_aligned_distance(
+    src: np.ndarray,
+    dst: np.ndarray,
+    global_indices: list[int] | None = None,
+) -> float:
+    if global_indices is None:
+        global_indices = list(range(len(src)))
+    src_n = _shape_normalize(src, global_indices)
+    dst_n = _shape_normalize(dst, global_indices)
+    if src_n is None or dst_n is None:
+        return float("inf")
+    return procrustes_rotation_distance(src_n, dst_n)
 
 
 def dissimilarity(
@@ -64,20 +84,19 @@ def dissimilarity(
     if len(q) == 0:
         return float("inf")
 
+    qn = _shape_normalize(q, global_indices)
+    gn = _shape_normalize(g, global_indices)
+    if qn is None or gn is None:
+        return float("inf")
+
     if method == CompareMethod.CENTROID_EUCLIDEAN:
-        qc = q - q.mean(axis=0)
-        gc = g - g.mean(axis=0)
-        return float(np.mean(np.linalg.norm(qc - gc, axis=1)))
+        return float(np.mean(np.linalg.norm(qn - gn, axis=1)))
 
     if method == CompareMethod.INTEROCULAR_NORMALIZED:
-        qs = q / _interocular_scale(q, global_indices)
-        gs = g / _interocular_scale(g, global_indices)
-        qc = qs - qs.mean(axis=0)
-        gc = gs - gs.mean(axis=0)
-        return float(np.mean(np.linalg.norm(qc - gc, axis=1)))
+        return float(np.mean(np.linalg.norm(qn - gn, axis=1)))
 
     if method == CompareMethod.PROCRUSTES_ALIGNED:
-        return procrustes_aligned_distance(q, g)
+        return procrustes_rotation_distance(qn, gn)
 
     raise ValueError(f"Unknown method: {method}")
 

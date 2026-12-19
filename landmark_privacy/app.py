@@ -33,7 +33,9 @@ class LandmarkPrivacyApp(tk.Tk):
         self.privacy_fpr = tk.DoubleVar(value=0.05)
         self.criteria_r1 = tk.DoubleVar(value=0.05)
         self.criteria_t5 = tk.DoubleVar(value=0.20)
-        self.criteria_include_exact = tk.BooleanVar(value=False)
+        self.criteria_include_exact = tk.BooleanVar(value=True)
+        self.geometry_tol = tk.StringVar(value="")
+        self.mode_status = tk.StringVar(value="Mode: cohort")
         self.mode = tk.StringVar(value=ExperimentMode.COHORT.value)
         self.ref_name = tk.StringVar()
         self._dataset: MuctDataset | None = None
@@ -99,9 +101,14 @@ class LandmarkPrivacyApp(tk.Tk):
         ttk.Entry(crit, textvariable=self.criteria_t5, width=8).grid(row=1, column=1)
         ttk.Checkbutton(
             crit,
-            text="Require exact-photo idealized test to pass",
+            text="Conservative assessment includes idealized same-image attack",
             variable=self.criteria_include_exact,
         ).grid(row=2, column=0, columnspan=2, sticky=tk.W)
+        ttk.Label(crit, text="Max geometry error (interocular units, optional):").grid(
+            row=3, column=0, sticky=tk.W
+        )
+        ttk.Entry(crit, textvariable=self.geometry_tol, width=8).grid(row=3, column=1)
+        ttk.Label(left, textvariable=self.mode_status, wraplength=280).pack(pady=4)
 
         ttk.Label(left, text="Max dev FPR for confident threshold:").pack(anchor=tk.W, pady=(6, 0))
         ttk.Entry(left, textvariable=self.privacy_fpr, width=8).pack(anchor=tk.W)
@@ -169,8 +176,15 @@ class LandmarkPrivacyApp(tk.Tk):
         report = validate_dataset_root(root)
         self._log(report.summary_text())
         if report.ok:
-            self._dataset = MuctDataset.load(root)
-            self._log(f"Loaded {len(self._dataset.records)} images.")
+                self._dataset = MuctDataset.load(root)
+                self._log(
+                    f"Loaded {len(self._dataset.records)} images, "
+                    f"{len(self._dataset.persons())} people."
+                )
+                self.mode_status.set(
+                    f"Mode: {self.mode.get()} | preview ref: optional | "
+                    f"cohort eval people available: see experiment log after run"
+                )
         else:
             messagebox.showerror("Validation failed", report.summary_text())
 
@@ -180,7 +194,6 @@ class LandmarkPrivacyApp(tk.Tk):
             return
         rec = random.choice(self._dataset.records)
         self.ref_name.set(rec.name)
-        self.mode.set(ExperimentMode.SINGLE_REFERENCE.value)
         self._refresh_preview()
 
     def _choose_ref(self) -> None:
@@ -199,7 +212,6 @@ class LandmarkPrivacyApp(tk.Tk):
             sel = lb.curselection()
             if sel:
                 self.ref_name.set(lb.get(sel[0]))
-                self.mode.set(ExperimentMode.SINGLE_REFERENCE.value)
                 picker.destroy()
                 self._refresh_preview()
 
@@ -238,15 +250,19 @@ class LandmarkPrivacyApp(tk.Tk):
         project_root = os.path.dirname(project_root)
         out_auto = os.path.join(default_results_dir(project_root), f"run_{stamp}")
 
+        geom_tol = self.geometry_tol.get().strip()
         settings = ExperimentSettings(
             dataset_root=root,
             landmark_counts=self._landmark_counts(),
             privacy_max_fpr=float(self.privacy_fpr.get()),
             mode=mode,
-            single_reference_image=self.ref_name.get().strip() or None,
+            single_reference_image=(
+                self.ref_name.get().strip() if mode == ExperimentMode.SINGLE_REFERENCE else None
+            ),
             criteria_rank1_max=float(self.criteria_r1.get()),
             criteria_top5_max=float(self.criteria_t5.get()),
-            criteria_include_exact_photo=bool(self.criteria_include_exact.get()),
+            criteria_conservative_includes_exact=bool(self.criteria_include_exact.get()),
+            geometry_error_max_normalized=float(geom_tol) if geom_tol else None,
             auto_export_dir=out_auto,
         )
         self._runner = ExperimentRunner(settings)
@@ -263,12 +279,16 @@ class LandmarkPrivacyApp(tk.Tk):
 
             try:
                 trials, summary, geometry, decision, meta = self._runner.run(on_progress=prog)
+                if not meta.get("completed"):
+                    raise RuntimeError("Run ended without marking complete.")
                 self.after(
                     0,
                     lambda: self._on_done(
                         trials, summary, geometry, decision, meta, settings, out_auto
                     ),
                 )
+            except InterruptedError:
+                self.after(0, lambda: self._on_cancelled())
             except Exception as exc:  # noqa: BLE001
                 self.after(0, lambda: messagebox.showerror("Experiment failed", str(exc)))
 
@@ -277,6 +297,10 @@ class LandmarkPrivacyApp(tk.Tk):
     def _on_progress(self, msg: str, frac: float) -> None:
         self.progress["value"] = frac * 100
         self.status.set(msg)
+
+    def _on_cancelled(self) -> None:
+        self.status.set("Cancelled — partial results not marked complete.")
+        self._log("Run cancelled; no complete export written.")
 
     def _on_done(self, trials, summary, geometry, decision, meta, settings, out_dir) -> None:
         self._last_summary = summary
@@ -330,11 +354,12 @@ class LandmarkPrivacyApp(tk.Tk):
         if not self._runner or not self.tree.selection():
             return
         disclosed = int(self.tree.selection()[0])
-        if not self._runner._rankings:
+        store = self._runner._ranking_records_for_ui
+        if not store:
             return
         matches = [
             r
-            for r in self._runner._rankings
+            for r in store
             if r.get("scenario") == "different_photo"
             and r.get("disclosed_points") == disclosed
             and r.get("subset_points") == disclosed

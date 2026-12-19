@@ -13,3 +13,4 @@ def test_different_photo_does_not_use_gallery_image_as_probe(synthetic_muct_root
     assert not diff.empty
     for _, row in diff.iterrows():
         assert row["reference_image"] != ""
+        assert row["reference_image"] != row["gallery_image_id"]

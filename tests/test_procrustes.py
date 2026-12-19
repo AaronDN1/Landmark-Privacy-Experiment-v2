@@ -11,7 +11,7 @@ def test_procrustes_invariant_to_similarity_transform():
     scale = 2.7
     t = np.array([15.0, -7.0])
     transformed = scale * (base @ rot.T) + t
-    d = procrustes_aligned_distance(base, transformed)
+    d = procrustes_aligned_distance(base, transformed, list(range(len(base))))
     assert d < 1e-6
 
 

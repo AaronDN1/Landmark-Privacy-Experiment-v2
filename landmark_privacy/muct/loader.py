@@ -42,14 +42,30 @@ def _row_to_landmarks(row: pd.Series) -> tuple[np.ndarray, np.ndarray]:
         coords[i, 1] = y
         if x == UNAVAILABLE_COORD and y == UNAVAILABLE_COORD:
             valid[i] = False
+        elif not np.isfinite(x) or not np.isfinite(y):
+            valid[i] = False
+    finite = np.isfinite(coords).all(axis=1)
+    valid &= finite
     return coords, valid
 
 
+@dataclass
+class LoadStats:
+    csv_rows_read: int = 0
+    records_loaded: int = 0
+    skipped_mirror: int = 0
+    skipped_camera: int = 0
+    skipped_missing_image: int = 0
+    skipped_bad_name: int = 0
+    skipped_invalid_landmarks: int = 0
+
+
 class MuctDataset:
-    def __init__(self, root: str, records: list[FaceRecord], warnings: list[str]):
+    def __init__(self, root: str, records: list[FaceRecord], warnings: list[str], stats: LoadStats):
         self.root = root
         self.records = records
         self.warnings = warnings
+        self.stats = stats
         self._by_name = {r.name: r for r in records}
         self._by_person: dict[str, list[FaceRecord]] = {}
         for r in records:
@@ -72,25 +88,36 @@ class MuctDataset:
         df = pd.read_csv(csv_path)
         records: list[FaceRecord] = []
         warnings: list[str] = []
+        stats = LoadStats(csv_rows_read=len(df))
 
         for _, row in df.iterrows():
             name = str(row["name"])
             try:
                 parsed = parse_image_name(name)
             except ValueError:
+                stats.skipped_bad_name += 1
                 warnings.append(f"Skipping row with unrecognized name: {name}")
                 continue
             if parsed.is_mirror and not include_mirrors:
+                stats.skipped_mirror += 1
                 continue
             if cameras is not None and parsed.camera not in cameras:
+                stats.skipped_camera += 1
                 continue
 
             img = image_path(root, name)
             if not os.path.isfile(img):
+                stats.skipped_missing_image += 1
                 warnings.append(f"Missing image file for annotation: {name}")
                 continue
 
             lm, valid = _row_to_landmarks(row)
+            if not np.all(np.isfinite(lm)):
+                stats.skipped_invalid_landmarks += 1
+                continue
+            if not np.any(valid):
+                stats.skipped_invalid_landmarks += 1
+                continue
             if require_all_selected_valid and selected_indices:
                 if not np.all(valid[selected_indices]):
                     continue
@@ -112,7 +139,8 @@ class MuctDataset:
         if not records:
             raise ValueError("No usable MUCT records found (check folder layout).")
 
-        return cls(root, records, warnings)
+        stats.records_loaded = len(records)
+        return cls(root, records, warnings, stats)
 
     def get(self, name: str) -> FaceRecord:
         return self._by_name[name]
